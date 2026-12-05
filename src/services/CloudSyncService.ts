@@ -1,16 +1,17 @@
 import type { QuestionProgress } from "../types"
-import { getSupabaseAuthSession, getSupabaseAuthUserId, getSupabaseValidAccessToken } from "./SupabaseAuthService"
+import { getSupabaseAuthSession, getSupabaseValidAccessToken } from "./SupabaseAuthService"
 
 const PROFILES_KEY = "quiz-profiles-v1"
 const ACTIVE_PROFILE_KEY = "quiz-active-profile-v1"
 const PROGRESS_PREFIX = "quiz-progress-v2"
 const STATS_PREFIX = "quiz-stats-v1"
 const SETTINGS_PREFIX = "quiz-settings-v1"
-const CLOUD_USER_ID_KEY = "quiz-cloud-user-id-v1"
 const CLOUD_SYNC_EVENT = "quiz-cloud-sync-local-change"
+const DEFAULT_HUB_API_URL = "https://hcnl-admin-hub.vercel.app"
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL?.trim() ?? ""
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ?? ""
+const HUB_API_URL = (import.meta.env.VITE_HUB_API_URL?.trim() || DEFAULT_HUB_API_URL).replace(/\/+$/, "")
 let hasLoggedCloudConfigWarning = false
 
 export interface CloudSyncDebugStatus {
@@ -18,6 +19,7 @@ export interface CloudSyncDebugStatus {
   hasUrl: boolean
   hasAnonKey: boolean
   hasAuthSession: boolean
+  hubUrl: string
 }
 
 interface LocalStats {
@@ -51,109 +53,137 @@ interface LocalSnapshot {
   settingsByProfile: Record<string, LocalSettings>
 }
 
-interface CloudProfileRow {
-  id: string
-  user_id: string
-  name: string
-  password_hash: string
-  created_at: string
-  last_login_at: string
-}
-
-interface CloudProgressRow {
-  user_id: string
-  profile_id: string
-  question_id: number
-  status: "unseen" | "correct" | "wrong"
-  correct_count: number
-  wrong_count: number
-  total_response_time_ms: number
-  last_result: "correct" | "wrong" | null
-  last_response_time_ms: number | null
-  last_updated: string | null
-}
-
-interface CloudStatsRow {
-  user_id: string
-  profile_id: string
-  total: number
-  correct: number
-  wrong: number
-  updated_at: string
-}
-
-interface CloudSettingsRow {
-  user_id: string
-  profile_id: string
-  auto_next: boolean
-  show_next_button: boolean
-  allow_repeat: boolean
-  question_scope: "all" | "first200" | "after200" | "supplement50"
-  practice_mode: "normal" | "focusWrongAndStale"
-  selected_categories: string[]
-  updated_at: string
-}
-
 function isSupabaseConfigured() {
-  return SUPABASE_URL.length > 0 && SUPABASE_ANON_KEY.length > 0
+  return SUPABASE_URL.length > 0 && SUPABASE_ANON_KEY.length > 0 && HUB_API_URL.length > 0
 }
 
 function logCloudConfigWarning() {
   if (hasLoggedCloudConfigWarning) return
   hasLoggedCloudConfigWarning = true
-  console.warn("[cloud-sync] disabled: missing Supabase env", {
+  console.warn("[cloud-sync] disabled: missing Supabase Auth or Hub API env", {
     hasUrl: SUPABASE_URL.length > 0,
     hasAnonKey: SUPABASE_ANON_KEY.length > 0,
+    hubUrl: HUB_API_URL,
   })
 }
 
-function getOrCreateCloudUserId() {
-  const existing = localStorage.getItem(CLOUD_USER_ID_KEY)
-  if (existing && existing.trim().length > 0) return existing
+function normalizeSnapshotFromHub(raw: unknown): LocalSnapshot | null {
+  if (!raw || typeof raw !== "object") return null
+  const candidate = raw as Partial<LocalSnapshot>
+  const profiles: LocalProfile[] = Array.isArray(candidate.profiles)
+    ? candidate.profiles.filter(
+        (p): p is LocalProfile =>
+          Boolean(p && typeof p === "object" && typeof p.id === "string" && typeof p.name === "string"),
+      )
+    : []
 
-  const generated =
-    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `cloud-user-${Date.now()}-${Math.random().toString(16).slice(2)}`
-  localStorage.setItem(CLOUD_USER_ID_KEY, generated)
-  return generated
-}
+  const progressByProfile: Record<string, QuestionProgress[]> = {}
+  if (candidate.progressByProfile && typeof candidate.progressByProfile === "object") {
+    for (const [profileId, items] of Object.entries(candidate.progressByProfile)) {
+      if (!Array.isArray(items)) continue
+      progressByProfile[profileId] = items
+        .map((item) => {
+          const rec = item as unknown as Record<string, unknown>
+          const questionId = Number(rec?.questionId)
+          if (!Number.isInteger(questionId) || questionId <= 0) return null
+          const status = rec?.status
+          if (status !== "unseen" && status !== "correct" && status !== "wrong") return null
+          const rawUpdated = rec?.lastUpdated
+          const lastUpdated =
+            rawUpdated instanceof Date
+              ? rawUpdated
+              : typeof rawUpdated === "string" && rawUpdated
+                ? new Date(rawUpdated)
+                : null
+          return {
+            questionId,
+            status,
+            correctCount: Math.max(0, Number(rec?.correctCount) || 0),
+            wrongCount: Math.max(0, Number(rec?.wrongCount) || 0),
+            totalResponseTimeMs: Math.max(0, Number(rec?.totalResponseTimeMs) || 0),
+            lastResult: rec?.lastResult === "correct" || rec?.lastResult === "wrong" ? rec.lastResult : null,
+            lastResponseTimeMs: rec?.lastResponseTimeMs == null ? null : Math.max(0, Number(rec.lastResponseTimeMs) || 0),
+            lastUpdated,
+          } as QuestionProgress
+        })
+        .filter((item): item is QuestionProgress => item !== null)
+    }
+  }
 
-async function getHeaders() {
-  const accessToken = await getSupabaseValidAccessToken()
+  const statsByProfile: Record<string, LocalStats> =
+    candidate.statsByProfile && typeof candidate.statsByProfile === "object"
+      ? (candidate.statsByProfile as Record<string, LocalStats>)
+      : {}
+
+  const settingsByProfile: Record<string, LocalSettings> =
+    candidate.settingsByProfile && typeof candidate.settingsByProfile === "object"
+      ? (candidate.settingsByProfile as Record<string, LocalSettings>)
+      : {}
+
   return {
-    apikey: SUPABASE_ANON_KEY,
-    Authorization: `Bearer ${accessToken ?? SUPABASE_ANON_KEY}`,
-    "Content-Type": "application/json",
+    profiles,
+    activeProfileId:
+      typeof candidate.activeProfileId === "string" && candidate.activeProfileId
+        ? candidate.activeProfileId
+        : profiles[0]?.id ?? null,
+    progressByProfile,
+    statsByProfile,
+    settingsByProfile,
   }
 }
 
-async function fetchTable<T>(table: string, userId: string): Promise<T[]> {
-  const url = `${SUPABASE_URL}/rest/v1/${table}?user_id=eq.${encodeURIComponent(userId)}&select=*`
-  const res = await fetch(url, { headers: await getHeaders() })
-  if (!res.ok) {
-    const body = await res.text().catch(() => "")
-    throw new Error(`Fetch ${table} failed: ${res.status} ${body}`)
-  }
-  return (await res.json()) as T[]
-}
-
-async function upsertRows<T>(table: string, rows: T[], onConflict: string) {
-  if (rows.length === 0) return
-
-  const url = `${SUPABASE_URL}/rest/v1/${table}?on_conflict=${encodeURIComponent(onConflict)}`
-  const res = await fetch(url, {
-    method: "POST",
+async function pullCloudSnapshotFromHub(accessToken: string): Promise<LocalSnapshot | null> {
+  const res = await fetch(`${HUB_API_URL}/api/apps-storage/trac-nghiem/snapshot`, {
+    method: "GET",
     headers: {
-      ...(await getHeaders()),
-      Prefer: "resolution=merge-duplicates,return=minimal",
+      Authorization: `Bearer ${accessToken}`,
+      Accept: "application/json",
     },
-    body: JSON.stringify(rows),
   })
-
   if (!res.ok) {
     const body = await res.text().catch(() => "")
-    throw new Error(`Upsert ${table} failed: ${res.status} ${body}`)
+    throw new Error(`Hub OneDrive pull failed: ${res.status} ${body}`)
+  }
+  const payload = (await res.json()) as { snapshot?: unknown }
+  return normalizeSnapshotFromHub(payload.snapshot)
+}
+
+async function pushLocalSnapshotToHub(accessToken: string, snapshot: LocalSnapshot): Promise<void> {
+  const serializedProgress: Record<string, Array<Record<string, unknown>>> = {}
+  for (const [profileId, items] of Object.entries(snapshot.progressByProfile)) {
+    serializedProgress[profileId] = items.map((item) => ({
+      questionId: item.questionId,
+      status: item.status,
+      correctCount: item.correctCount,
+      wrongCount: item.wrongCount,
+      totalResponseTimeMs: item.totalResponseTimeMs,
+      lastResult: item.lastResult,
+      lastResponseTimeMs: item.lastResponseTimeMs,
+      lastUpdated:
+        item.lastUpdated instanceof Date
+          ? item.lastUpdated.toISOString()
+          : typeof item.lastUpdated === "string"
+            ? item.lastUpdated
+            : null,
+    }))
+  }
+
+  const res = await fetch(`${HUB_API_URL}/api/apps-storage/trac-nghiem/snapshot`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      snapshot: {
+        ...snapshot,
+        progressByProfile: serializedProgress,
+      },
+    }),
+  })
+  if (!res.ok) {
+    const body = await res.text().catch(() => "")
+    throw new Error(`Hub OneDrive push failed: ${res.status} ${body}`)
   }
 }
 
@@ -257,7 +287,12 @@ function writeLocalSnapshot(snapshot: LocalSnapshot) {
       totalResponseTimeMs: item.totalResponseTimeMs,
       lastResult: item.lastResult,
       lastResponseTimeMs: item.lastResponseTimeMs,
-      lastUpdated: item.lastUpdated ? item.lastUpdated.toISOString() : null,
+      lastUpdated:
+        item.lastUpdated instanceof Date
+          ? item.lastUpdated.toISOString()
+          : typeof item.lastUpdated === "string"
+            ? item.lastUpdated
+            : null,
     }))
     localStorage.setItem(`${PROGRESS_PREFIX}:${profileId}`, JSON.stringify(storedProgress))
 
@@ -271,131 +306,6 @@ function writeLocalSnapshot(snapshot: LocalSnapshot) {
       selectedCategories: [],
     }))
   }
-}
-
-function buildSnapshotFromCloud(
-  profileRows: CloudProfileRow[],
-  progressRows: CloudProgressRow[],
-  statsRows: CloudStatsRow[],
-  settingsRows: CloudSettingsRow[],
-): LocalSnapshot {
-  const profiles: LocalProfile[] = profileRows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    password: row.password_hash,
-    createdAt: row.created_at,
-    lastLoginAt: row.last_login_at,
-  }))
-
-  const progressByProfile: Record<string, QuestionProgress[]> = {}
-  for (const row of progressRows) {
-    const list = progressByProfile[row.profile_id] ?? []
-    list.push({
-      questionId: row.question_id,
-      status: row.status,
-      correctCount: row.correct_count,
-      wrongCount: row.wrong_count,
-      totalResponseTimeMs: row.total_response_time_ms,
-      lastResult: row.last_result,
-      lastResponseTimeMs: row.last_response_time_ms,
-      lastUpdated: row.last_updated ? new Date(row.last_updated) : null,
-    })
-    progressByProfile[row.profile_id] = list
-  }
-
-  const statsByProfile: Record<string, LocalStats> = {}
-  for (const row of statsRows) {
-    statsByProfile[row.profile_id] = {
-      total: row.total,
-      correct: row.correct,
-      wrong: row.wrong,
-    }
-  }
-
-  const settingsByProfile: Record<string, LocalSettings> = {}
-  for (const row of settingsRows) {
-    settingsByProfile[row.profile_id] = {
-      autoNext: row.auto_next,
-      showNextButton: row.show_next_button,
-      allowRepeat: row.allow_repeat,
-      questionScope: row.question_scope,
-      practiceMode: row.practice_mode,
-      selectedCategories: Array.isArray(row.selected_categories) ? row.selected_categories : [],
-    }
-  }
-
-  return {
-    profiles,
-    activeProfileId: profiles[0]?.id ?? null,
-    progressByProfile,
-    statsByProfile,
-    settingsByProfile,
-  }
-}
-
-async function pullCloudSnapshot(userId: string): Promise<LocalSnapshot> {
-  const [profiles, progress, stats, settings] = await Promise.all([
-    fetchTable<CloudProfileRow>("profiles", userId),
-    fetchTable<CloudProgressRow>("question_progress", userId),
-    fetchTable<CloudStatsRow>("stats", userId),
-    fetchTable<CloudSettingsRow>("settings", userId),
-  ])
-  return buildSnapshotFromCloud(profiles, progress, stats, settings)
-}
-
-async function pushLocalSnapshot(userId: string, snapshot: LocalSnapshot) {
-  const now = new Date().toISOString()
-  const profileRows: CloudProfileRow[] = snapshot.profiles.map((profile) => ({
-    id: profile.id,
-    user_id: userId,
-    name: profile.name,
-    password_hash: profile.password,
-    created_at: profile.createdAt,
-    last_login_at: profile.lastLoginAt,
-  }))
-
-  const progressRows: CloudProgressRow[] = snapshot.profiles.flatMap((profile) =>
-    (snapshot.progressByProfile[profile.id] ?? []).map((item) => ({
-      user_id: userId,
-      profile_id: profile.id,
-      question_id: item.questionId,
-      status: item.status,
-      correct_count: item.correctCount,
-      wrong_count: item.wrongCount,
-      total_response_time_ms: item.totalResponseTimeMs,
-      last_result: item.lastResult,
-      last_response_time_ms: item.lastResponseTimeMs,
-      last_updated: item.lastUpdated ? item.lastUpdated.toISOString() : null,
-    })),
-  )
-
-  const statsRows: CloudStatsRow[] = snapshot.profiles.map((profile) => ({
-    user_id: userId,
-    profile_id: profile.id,
-    total: snapshot.statsByProfile[profile.id]?.total ?? 0,
-    correct: snapshot.statsByProfile[profile.id]?.correct ?? 0,
-    wrong: snapshot.statsByProfile[profile.id]?.wrong ?? 0,
-    updated_at: now,
-  }))
-
-  const settingsRows: CloudSettingsRow[] = snapshot.profiles.map((profile) => ({
-    user_id: userId,
-    profile_id: profile.id,
-    auto_next: snapshot.settingsByProfile[profile.id]?.autoNext ?? true,
-    show_next_button: snapshot.settingsByProfile[profile.id]?.showNextButton ?? true,
-    allow_repeat: snapshot.settingsByProfile[profile.id]?.allowRepeat ?? true,
-    question_scope: snapshot.settingsByProfile[profile.id]?.questionScope ?? "all",
-    practice_mode: snapshot.settingsByProfile[profile.id]?.practiceMode ?? "normal",
-    selected_categories: snapshot.settingsByProfile[profile.id]?.selectedCategories ?? [],
-    updated_at: now,
-  }))
-
-  await Promise.all([
-    upsertRows("profiles", profileRows, "id"),
-    upsertRows("question_progress", progressRows, "user_id,profile_id,question_id"),
-    upsertRows("stats", statsRows, "user_id,profile_id"),
-    upsertRows("settings", settingsRows, "user_id,profile_id"),
-  ])
 }
 
 export function notifyLocalDataChanged() {
@@ -412,11 +322,8 @@ export function getCloudSyncDebugStatus(): CloudSyncDebugStatus {
     hasUrl: SUPABASE_URL.length > 0,
     hasAnonKey: SUPABASE_ANON_KEY.length > 0,
     hasAuthSession: !!getSupabaseAuthSession(),
+    hubUrl: HUB_API_URL,
   }
-}
-
-function resolveCloudUserId() {
-  return getSupabaseAuthUserId() ?? getOrCreateCloudUserId()
 }
 
 export async function reconcileCloudWithLocal() {
@@ -424,17 +331,20 @@ export async function reconcileCloudWithLocal() {
     logCloudConfigWarning()
     return
   }
-  const userId = resolveCloudUserId()
+  const accessToken = await getSupabaseValidAccessToken()
+  if (!accessToken) return
 
   const localSnapshot = readLocalSnapshot()
-  const cloudSnapshot = await pullCloudSnapshot(userId)
-  const hasCloudData =
-    cloudSnapshot.profiles.length > 0 ||
-    Object.keys(cloudSnapshot.progressByProfile).length > 0 ||
-    Object.keys(cloudSnapshot.statsByProfile).length > 0 ||
-    Object.keys(cloudSnapshot.settingsByProfile).length > 0
+  const cloudSnapshot = await pullCloudSnapshotFromHub(accessToken)
+  const hasCloudData = Boolean(
+    cloudSnapshot &&
+      (cloudSnapshot.profiles.length > 0 ||
+        Object.keys(cloudSnapshot.progressByProfile).length > 0 ||
+        Object.keys(cloudSnapshot.statsByProfile).length > 0 ||
+        Object.keys(cloudSnapshot.settingsByProfile).length > 0),
+  )
 
-  if (hasCloudData) {
+  if (hasCloudData && cloudSnapshot) {
     const activeProfileId = localSnapshot.activeProfileId
     writeLocalSnapshot({
       ...cloudSnapshot,
@@ -446,13 +356,14 @@ export async function reconcileCloudWithLocal() {
     return
   }
 
-  await pushLocalSnapshot(userId, localSnapshot)
+  await pushLocalSnapshotToHub(accessToken, localSnapshot)
 }
 
 export async function pushCurrentLocalStateToCloud() {
   if (!isSupabaseConfigured()) return
-  const userId = resolveCloudUserId()
-  await pushLocalSnapshot(userId, readLocalSnapshot())
+  const accessToken = await getSupabaseValidAccessToken()
+  if (!accessToken) return
+  await pushLocalSnapshotToHub(accessToken, readLocalSnapshot())
 }
 
 export function bindCloudAutoSync() {

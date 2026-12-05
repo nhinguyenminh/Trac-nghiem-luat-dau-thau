@@ -143,9 +143,9 @@ export default function ProfilePage() {
   return (
     <div className="flex flex-col gap-6">
       <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-        <h2 className="text-lg font-semibold text-slate-900">Tài khoản cloud (Supabase Auth)</h2>
+        <h2 className="text-lg font-semibold text-slate-900">Tài khoản cloud (Supabase Auth + OneDrive)</h2>
         <p className="mt-1 text-sm text-slate-600">
-          Đăng nhập email để đồng bộ dữ liệu giữa nhiều máy theo chuẩn production.
+          Đăng nhập email (tài khoản dùng chung HCNL Hub) để đồng bộ dữ liệu học tập lên OneDrive Cloud giữa nhiều máy.
         </p>
 
         <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
