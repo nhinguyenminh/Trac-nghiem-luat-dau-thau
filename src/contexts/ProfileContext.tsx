@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState } 
 import type { ReactNode } from "react"
 import type { UserProfile } from "../types"
 import { bindCloudAutoSync, isCloudSyncEnabled, reconcileCloudWithLocal } from "../services/CloudSyncService"
+import { consumeSsoTicketFromUrl } from "../services/SupabaseAuthService"
 import {
   createProfile as createProfileRecord,
   deleteProfile as deleteProfileRecord,
@@ -47,7 +48,11 @@ export function ProfileProvider({ children }: { children: ReactNode }) {
 
     let disposed = false
     const unbind = bindCloudAutoSync()
-    void reconcileCloudWithLocal()
+    void consumeSsoTicketFromUrl()
+      .catch((error) => {
+        console.warn("[sso] handoff failed", error)
+      })
+      .then(() => reconcileCloudWithLocal())
       .catch((error) => {
         console.warn("[cloud-sync] reconcile failed", error)
       })

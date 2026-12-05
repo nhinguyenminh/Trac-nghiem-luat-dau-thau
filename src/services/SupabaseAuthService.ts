@@ -1,6 +1,10 @@
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL?.trim() ?? ""
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY?.trim() ?? ""
+const HUB_API_URL = (import.meta.env.VITE_HUB_API_URL?.trim() || "https://hcnl-admin-hub.vercel.app").replace(/\/+$/, "")
 const AUTH_SESSION_KEY = "quiz-supabase-auth-session-v1"
+export const SUPABASE_AUTH_CHANGED_EVENT = "quiz-supabase-auth-changed"
+
+let inFlightSsoExchange: Promise<SupabaseAuthSession | null> | null = null
 
 export interface SupabaseAuthSession {
   accessToken: string
@@ -79,10 +83,92 @@ function readSessionRaw(): SupabaseAuthSession | null {
 
 function writeSession(session: SupabaseAuthSession) {
   localStorage.setItem(AUTH_SESSION_KEY, JSON.stringify(session))
+  window.dispatchEvent(new CustomEvent(SUPABASE_AUTH_CHANGED_EVENT))
 }
 
 export function clearSupabaseAuthSession() {
   localStorage.removeItem(AUTH_SESSION_KEY)
+  window.dispatchEvent(new CustomEvent(SUPABASE_AUTH_CHANGED_EVENT))
+}
+
+function decodeJwtExpMs(token: string): number {
+  try {
+    const parts = token.split(".")
+    if (parts.length < 2) return Date.now() + 55 * 60_000
+    const b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/")
+    const padded = b64 + "=".repeat((4 - (b64.length % 4)) % 4)
+    const parsed = JSON.parse(atob(padded)) as { exp?: number }
+    if (typeof parsed.exp === "number" && Number.isFinite(parsed.exp) && parsed.exp > 0) {
+      return parsed.exp * 1000
+    }
+  } catch {
+    // Fallback below
+  }
+  return Date.now() + 55 * 60_000
+}
+
+function extractAndStripSsoTicket(): string | null {
+  if (typeof window === "undefined") return null
+
+  const rawHash = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : window.location.hash
+  if (rawHash) {
+    const hashParams = new URLSearchParams(rawHash)
+    const ticket = hashParams.get("sso_ticket")?.trim()
+    if (ticket) {
+      hashParams.delete("sso_ticket")
+      const nextHash = hashParams.toString()
+      const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ""}`
+      window.history.replaceState(null, "", cleanUrl)
+      return ticket
+    }
+  }
+
+  const searchParams = new URLSearchParams(window.location.search)
+  const queryTicket = searchParams.get("sso_ticket")?.trim()
+  if (queryTicket) {
+    searchParams.delete("sso_ticket")
+    const nextSearch = searchParams.toString()
+    const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`
+    window.history.replaceState(null, "", cleanUrl)
+    return queryTicket
+  }
+
+  return null
+}
+
+export function consumeSsoTicketFromUrl(): Promise<SupabaseAuthSession | null> {
+  if (inFlightSsoExchange) return inFlightSsoExchange
+
+  const ticket = extractAndStripSsoTicket()
+  if (!ticket) return Promise.resolve(null)
+
+  inFlightSsoExchange = (async () => {
+    const res = await fetch(`${HUB_API_URL}/api/apps-storage/auth/exchange-sso`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ticket }),
+    })
+    const payload = (await res.json().catch(() => ({}))) as {
+      access_token?: string
+      refresh_token?: string
+      user?: { id?: string; email?: string | null }
+      error?: string
+    }
+    if (!res.ok || !payload.access_token || !payload.refresh_token || !payload.user?.id) {
+      throw new Error(payload.error || `Đăng nhập SSO từ HCNL Hub thất bại (HTTP ${res.status})`)
+    }
+    const session: SupabaseAuthSession = {
+      accessToken: payload.access_token,
+      refreshToken: payload.refresh_token,
+      userId: payload.user.id,
+      email: payload.user.email ?? null,
+      expiresAt: decodeJwtExpMs(payload.access_token),
+    }
+    writeSession(session)
+    return session
+  })()
+
+  return inFlightSsoExchange
 }
 
 export function getSupabaseAuthSession() {

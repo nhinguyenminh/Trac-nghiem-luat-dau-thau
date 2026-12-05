@@ -9,6 +9,7 @@ import {
   getSupabaseAuthSession,
   signInWithSupabase,
   signUpWithSupabase,
+  SUPABASE_AUTH_CHANGED_EVENT,
 } from "../services/SupabaseAuthService"
 import { useProfile } from "../contexts/ProfileContext"
 import type { Question, QuestionProgress } from "../types"
@@ -45,6 +46,14 @@ export default function ProfilePage() {
   useEffect(() => {
     setProgress(readProgress(activeProfile?.id ?? null))
   }, [activeProfile?.id])
+
+  useEffect(() => {
+    const onAuthChanged = () => {
+      setCloudAuthSession(getSupabaseAuthSession())
+    }
+    window.addEventListener(SUPABASE_AUTH_CHANGED_EVENT, onAuthChanged)
+    return () => window.removeEventListener(SUPABASE_AUTH_CHANGED_EVENT, onAuthChanged)
+  }, [])
 
   useEffect(() => {
     const questionsUrl = `${import.meta.env.BASE_URL}${SUBJECT.questionsFileName}`

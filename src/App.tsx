@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react"
 import { Routes, Route, Link, useLocation } from "react-router-dom"
 import { GraduationCap } from "lucide-react"
 import { Analytics } from "@vercel/analytics/react"
@@ -7,6 +8,7 @@ import PracticePage from "./pages/PracticePage"
 import QuizPage from "./pages/QuizPage"
 import MockExamPage from "./pages/MockExamPage"
 import { getCloudSyncDebugStatus } from "./services/CloudSyncService"
+import { SUPABASE_AUTH_CHANGED_EVENT } from "./services/SupabaseAuthService"
 import SUBJECT from "./config/subject"
 
 function Header() {
@@ -66,7 +68,13 @@ function Header() {
 }
 
 export default function App() {
-  const cloudStatus = getCloudSyncDebugStatus()
+  const [cloudStatus, setCloudStatus] = useState(() => getCloudSyncDebugStatus())
+
+  useEffect(() => {
+    const refresh = () => setCloudStatus(getCloudSyncDebugStatus())
+    window.addEventListener(SUPABASE_AUTH_CHANGED_EVENT, refresh)
+    return () => window.removeEventListener(SUPABASE_AUTH_CHANGED_EVENT, refresh)
+  }, [])
 
   return (
     <div className="flex min-h-full flex-col bg-slate-50 text-slate-800">
