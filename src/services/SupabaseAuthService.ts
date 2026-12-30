@@ -107,30 +107,34 @@ function decodeJwtExpMs(token: string): number {
   return Date.now() + 55 * 60_000
 }
 
-function extractAndStripSsoTicket(): string | null {
+function extractAndStripSsoTicket(): { ticket: string; emailHint: string | null } | null {
   if (typeof window === "undefined") return null
 
   const rawHash = window.location.hash.startsWith("#") ? window.location.hash.slice(1) : window.location.hash
   if (rawHash) {
     const hashParams = new URLSearchParams(rawHash)
     const ticket = hashParams.get("sso_ticket")?.trim()
+    const emailHint = hashParams.get("sso_email")?.trim().toLowerCase() || null
     if (ticket) {
       hashParams.delete("sso_ticket")
+      hashParams.delete("sso_email")
       const nextHash = hashParams.toString()
       const cleanUrl = `${window.location.pathname}${window.location.search}${nextHash ? `#${nextHash}` : ""}`
       window.history.replaceState(null, "", cleanUrl)
-      return ticket
+      return { ticket, emailHint }
     }
   }
 
   const searchParams = new URLSearchParams(window.location.search)
   const queryTicket = searchParams.get("sso_ticket")?.trim()
+  const queryEmailHint = searchParams.get("sso_email")?.trim().toLowerCase() || null
   if (queryTicket) {
     searchParams.delete("sso_ticket")
+    searchParams.delete("sso_email")
     const nextSearch = searchParams.toString()
     const cleanUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`
     window.history.replaceState(null, "", cleanUrl)
-    return queryTicket
+    return { ticket: queryTicket, emailHint: queryEmailHint }
   }
 
   return null
@@ -139,14 +143,25 @@ function extractAndStripSsoTicket(): string | null {
 export function consumeSsoTicketFromUrl(): Promise<SupabaseAuthSession | null> {
   if (inFlightSsoExchange) return inFlightSsoExchange
 
-  const ticket = extractAndStripSsoTicket()
-  if (!ticket) return Promise.resolve(null)
+  const extracted = extractAndStripSsoTicket()
+  if (!extracted?.ticket) return Promise.resolve(null)
+
+  // Fast path (0ms): if the shared HCNL account is already signed in and valid locally, skip network exchange
+  const existing = readSessionRaw()
+  if (
+    existing &&
+    extracted.emailHint &&
+    (existing.email || "").trim().toLowerCase() === extracted.emailHint &&
+    existing.expiresAt - Date.now() > 60_000
+  ) {
+    return Promise.resolve(existing)
+  }
 
   inFlightSsoExchange = (async () => {
     const res = await fetch(`${HUB_API_URL}/api/apps-storage/auth/exchange-sso`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ticket }),
+      body: JSON.stringify({ ticket: extracted.ticket }),
     })
     const payload = (await res.json().catch(() => ({}))) as {
       access_token?: string
